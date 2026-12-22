@@ -181,6 +181,17 @@ stream is bounded by the receiver's panel (Balanced and Fast then scale from
 that bound), and on odd-width iPhone panels (1179 pixels) Balanced is 2
 pixels narrower, because presets scale from the even desktop.
 
+**Additive example: `hello.brightness` (PROTOCOL.md 6.9).** Nothing is
+replaced, so there is no second phase. The receiver reports a level only
+after the sender asked on that connection, so an older sender never gets a
+message it does not know.
+
+| Sender | Receiver | Result |
+|---|---|---|
+| new Mac sender | released iOS, any Mac, Linux or Android receiver | no offer in `hello`: no slider, nothing sent |
+| released Mac, Windows or Linux sender | new iOS | the offer is ignored and nothing is asked: the backlight is never touched |
+| new Mac sender | new iOS | a brightness slider per device; the level chosen on the Mac returns on each new connection |
+
 **Not supported / hazards:**
 
 - **Silent breaking changes.** Never change framing or field semantics without

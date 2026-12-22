@@ -165,6 +165,60 @@ final class DeviceSession: ObservableObject, Identifiable {
     func helloArrived(_ info: PhoneInfo) {
         lastHello = info
         refreshDisplaySize()
+        brightnessState.hello(level: info.brightnessLevel, now: Self.now)
+        publishBrightness()
+    }
+
+    // The receiver's backlight (PROTOCOL.md 6.9): nil while its hello does
+    // not offer it. setBrightness is the only way to change it from here;
+    // the menu slider uses it.
+    @Published private(set) var brightness: Double?
+    private var brightnessState = SenderBrightness()
+    private var brightnessPacer = BrightnessPacer(interval: 1.0 / 15, skipsRepeats: false)
+    private var brightnessFlush: Task<Void, Never>?
+    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// A new connection offers brightness: send this device's desk level if
+    /// it has one, else only ask for reports, which leaves the level alone.
+    func brightnessOffered(_ info: PhoneInfo) {
+        let desk = info.id.flatMap { DeskBrightnessStore.load(key: DeskBrightnessStore.key(installID: $0)) }
+        if let desk, let level = brightnessState.localSet(desk, now: Self.now) {
+            Log.info("session \(id) brightness: back to the desk level \(level)")
+            sender.sendBrightness(level)
+        } else {
+            sender.sendBrightness(nil)
+        }
+        publishBrightness()
+    }
+
+    func brightnessReported(_ level: Double) {
+        brightnessState.report(level, now: Self.now)
+        publishBrightness()
+    }
+
+    /// A level chosen on this Mac: shown at once, kept as the desk level,
+    /// sent at most fifteen times a second with the last one always sent.
+    func setBrightness(_ level: Double) {
+        let now = Self.now
+        guard let level = brightnessState.localSet(level, now: now) else { return }
+        publishBrightness()
+        if let installID = deviceID {
+            DeskBrightnessStore.save(level, key: DeskBrightnessStore.key(installID: installID))
+        }
+        if let value = brightnessPacer.offer(level, now: now) {
+            sender.sendBrightness(value)
+        } else if brightnessFlush == nil, let deadline = brightnessPacer.deadline {
+            brightnessFlush = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(max(0, deadline - now) * 1_000_000_000))
+                guard let self else { return }
+                self.brightnessFlush = nil
+                if let value = self.brightnessPacer.fire(now: Self.now) { self.sender.sendBrightness(value) }
+            }
+        }
+    }
+
+    private func publishBrightness() {
+        if brightness != brightnessState.shown { brightness = brightnessState.shown }
     }
 
     func setDisplaySize(_ size: DisplaySize) {
@@ -771,6 +825,12 @@ final class SenderController: ObservableObject {
             // is cabled — take the upgrade opportunity right away.
             self.autoConnect()
         }
+        sender.onBrightnessOffered = { [weak session] info in
+            session?.brightnessOffered(info)
+        }
+        sender.onBrightness = { [weak session] level in
+            session?.brightnessReported(level)
+        }
         sender.onStats = { [weak session] frames, _ in
             session?.framesSent = frames
         }
@@ -1238,6 +1298,7 @@ struct SessionRow: View {
     let controller: SenderController
     @State private var confirmingShutdown = false
     @State private var choosingDisplaySize = false
+    @State private var adjustingBrightness = false
 
     private var statusColor: Color {
         if session.status.hasPrefix("Extending") || session.status.hasPrefix("Mirroring")
@@ -1284,6 +1345,18 @@ struct SessionRow: View {
                     Text("Apps on it with unsaved changes can still stop the shutdown.")
                 }
             }
+            if session.brightness != nil {
+                Button {
+                    adjustingBrightness = true
+                } label: {
+                    Image(systemName: "sun.max")
+                }
+                .controlSize(.small)
+                .help("Brightness of \(title)")
+                .popover(isPresented: $adjustingBrightness, arrowEdge: .bottom) {
+                    BrightnessSlider(session: session)
+                }
+            }
             if !session.displaySizeOutcomes.isEmpty {
                 Button {
                     choosingDisplaySize = true
@@ -1299,6 +1372,28 @@ struct SessionRow: View {
             Button("Disconnect") { controller.disconnect(session) }
                 .controlSize(.small)
         }
+    }
+}
+
+/// The device's backlight (PROTOCOL.md 6.9), shown while it offers control.
+@MainActor
+struct BrightnessSlider: View {
+    @ObservedObject var session: DeviceSession
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "sun.min")
+                .foregroundStyle(.secondary)
+            Slider(value: Binding(
+                get: { session.brightness ?? 0 },
+                set: { session.setBrightness($0) }), in: 0...1)
+                .frame(width: 180)
+                .accessibilityLabel("Brightness")
+            Image(systemName: "sun.max")
+                .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .fixedSize()
     }
 }
 

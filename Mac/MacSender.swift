@@ -56,6 +56,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // Fired on every hello — carries the receiver's install id so the
     // controller can deduplicate USB/WiFi sessions to the same device.
     @MainActor var onHello: ((PhoneInfo) -> Void)?
+    // Backlight (PROTOCOL.md 6.9): fired right after onHello for the first
+    // hello on a connection that offers it (send a level or ask for
+    // reports), and with every level the receiver reports.
+    @MainActor var onBrightnessOffered: ((PhoneInfo) -> Void)?
+    @MainActor var onBrightness: ((Double) -> Void)?
     // Fired when the user stopped the capture from the system UI (menu-bar
     // recording indicator / "Stop Extending"). The controller disconnects
     // the session — teardown plus auto-connect opt-out — so the app honors
@@ -157,6 +162,8 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // same address (e.g. an H.264-only release build): until this connection's
     // hello offers HEVC, an HEVC stream is neither announced nor sent to it.
     private var helloSeenOnConnection = false
+    // Queue-confined: this connection's latest hello offers brightness.
+    private var brightnessOffered = false
     private var peerAcceptsActiveCodec: Bool {
         guard activeStreamConfigurationSnapshot?.codec == VideoStreamConfiguration.hevcCodec
         else { return true }
@@ -1760,6 +1767,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // gets. Encoder completions run on `queue` like this does, so no
         // frame can slip in between.
         helloSeenOnConnection = false
+        brightnessOffered = false
         if let selected = activeStreamConfigurationSnapshot, peerAcceptsActiveCodec {
             sendStreamConfiguration(selected, on: conn)
         }
@@ -2604,7 +2612,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 // A fresh dial classifies before the hello names the device —
                 // now that it has, decide again (see the comment on the func).
                 if let conn = connection { refreshDirectLinkClassification(for: conn) }
-                Task { @MainActor in self.onHello?(info) }
+                let newlyOffered = info.brightnessLevel != nil && !brightnessOffered
+                brightnessOffered = info.brightnessLevel != nil
+                Task { @MainActor in
+                    self.onHello?(info)
+                    if newlyOffered { self.onBrightnessOffered?(info) }
+                }
                 if let port = info.cursorPort {
                     openCursorChannel(port: port)
                 } else {
@@ -2694,6 +2707,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // periodic keyframes are off) — force an IDR on the next frame.
             Log.info("phone requested keyframe")
             needsKeyframe = true
+        case WireMessage.brightness:
+            if let level = (obj["level"] as? Double).flatMap(BrightnessOffer.valid) {
+                Task { @MainActor in self.onBrightness?(level) }
+            }
         case WireMessage.sleeping:
             // The device locked and is about to close on us. Hand the
             // session to the controller right away: it tears the virtual
@@ -3095,6 +3112,16 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let self else { return }
             Log.info("asking the receiver to \(action.rawValue)")
             self.sendJSONFrame("{\"type\":\"\(WireMessage.power)\",\"action\":\"\(action.rawValue)\"}")
+        }
+    }
+
+    /// Set the receiver's backlight, or with nil only ask for its reports
+    /// (PROTOCOL.md 6.9). Dropped unless the latest hello offers it.
+    func sendBrightness(_ level: Double?) {
+        queue.async { [weak self] in
+            guard let self, self.brightnessOffered else { return }
+            let field = level.map { String(format: ",\"level\":%.4f", min(max($0, 0), 1)) } ?? ""
+            self.sendJSONFrame("{\"type\":\"\(WireMessage.brightness)\"\(field)}")
         }
     }
 
