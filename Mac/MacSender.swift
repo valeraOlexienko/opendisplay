@@ -61,6 +61,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // reports), and with every level the receiver reports.
     @MainActor var onBrightnessOffered: ((PhoneInfo) -> Void)?
     @MainActor var onBrightness: ((Double) -> Void)?
+    // The virtual display this session extends onto, on every change; 0
+    // while there is none. Never fired in mirror mode, whose capture is
+    // this Mac's own screen.
+    @MainActor var onExtendedDisplay: ((CGDirectDisplayID) -> Void)?
     // Fired when the user stopped the capture from the system UI (menu-bar
     // recording indicator / "Stop Extending"). The controller disconnects
     // the session — teardown plus auto-connect opt-out — so the app honors
@@ -322,7 +326,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // Only touched on `cursorQueue`.
     private var cursorSessionGeneration: UInt64 = 0
     private var captureDisplayID: CGDirectDisplayID = 0 {
-        didSet { portal.setDisplay(mode == .extend ? captureDisplayID : 0) }
+        didSet {
+            portal.setDisplay(mode == .extend ? captureDisplayID : 0)
+            if mode == .extend, captureDisplayID != oldValue {
+                let id = captureDisplayID
+                Task { @MainActor in self.onExtendedDisplay?(id) }
+            }
+        }
     }
     /// The receiving Mac's desktop, reached by pushing the pointer out of
     /// the virtual display (PROTOCOL.md 6.8). Idle until a receiver offers it.

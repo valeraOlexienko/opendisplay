@@ -56,6 +56,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if presentation != .menuBar {
             MainWindow.show()
         }
+        SenderController.shared.startControl()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        SenderController.shared.stopControl()
     }
 
     // Background/Dock modes: opening the app again (Spotlight, Finder, Dock
@@ -218,8 +223,16 @@ final class DeviceSession: ObservableObject, Identifiable {
     }
 
     private func publishBrightness() {
-        if brightness != brightnessState.shown { brightness = brightnessState.shown }
+        guard brightness != brightnessState.shown else { return }
+        brightness = brightnessState.shown
+        onBrightnessChange?()
     }
+
+    /// Set by the controller: the level shown changed.
+    var onBrightnessChange: (() -> Void)?
+
+    // The virtual display in extend mode, 0 while there is none.
+    var extendedDisplay: CGDirectDisplayID = 0
 
     func setDisplaySize(_ size: DisplaySize) {
         guard let info = lastHello else { return }
@@ -265,12 +278,19 @@ final class SenderController: ObservableObject {
         }
     }
 
-    @Published var sessions: [DeviceSession] = []
-    @Published var discovered: [NWBrowser.Result] = []
+    @Published var sessions: [DeviceSession] = [] {
+        didSet { control.changed() }
+    }
+    // Both lists name the menu's rows, which the control state repeats.
+    @Published var discovered: [NWBrowser.Result] = [] {
+        didSet { control.changed() }
+    }
     // Every cabled device: usbmuxd's iPhones and iPads plus Android devices
     // in accessory mode (udid `aoa:<serial>`). The connection policy treats
     // them alike.
-    @Published var usbDevices: [UsbmuxDevice] = []
+    @Published var usbDevices: [UsbmuxDevice] = [] {
+        didSet { control.changed() }
+    }
     private var usbmuxDevices: [UsbmuxDevice] = []
     private var accessoryDevices: [UsbmuxDevice] = []
     // `-host x.x.x.x` / `-port n` bypass usbmuxd with a manual TCP endpoint
@@ -284,6 +304,37 @@ final class SenderController: ObservableObject {
     }
 
     var running: Bool { !sessions.isEmpty }
+
+    // The local control interface (CONTROL.md): brightness apps and scripts
+    // list the devices and set a backlight. It is told of every change to
+    // the list, a hello, a display rebuild and a level shown.
+    private lazy var control: ControlService = {
+        let control = ControlService()
+        control.displays = { [weak self] in self?.controlDisplays() ?? [] }
+        control.onSet = { [weak self] id, level in
+            self?.sessions.first { $0.deviceID == id && $0.brightness != nil }?.setBrightness(level)
+        }
+        return control
+    }()
+
+    func startControl() { control.start() }
+    func stopControl() { control.stop() }
+
+    /// One entry per device that has said hello, named as its menu row.
+    private func controlDisplays() -> [ControlDisplay] {
+        var rowNames: [String: String] = [:]
+        for entry in deviceEntries {
+            if let session = session(for: entry), rowNames[session.id] == nil { rowNames[session.id] = entry.name }
+        }
+        var listed = Set<String>()
+        return sessions.compactMap { session in
+            guard !session.failed, let id = session.deviceID, listed.insert(id).inserted else { return nil }
+            let display = mode == .extend && session.extendedDisplay != 0 ? session.extendedDisplay : nil
+            return ControlDisplay(id: id, name: rowNames[session.id] ?? session.name,
+                                  kind: session.deviceKind ?? "device",
+                                  displayID: display, mode: mode.rawValue, brightness: session.brightness)
+        }
+    }
 
     private var browser: NWBrowser?
     /// Local Network access is off for this app. macOS has no API to ask,
@@ -824,12 +875,18 @@ final class SenderController: ObservableObject {
             // The learned identity may reveal that this WiFi session's device
             // is cabled — take the upgrade opportunity right away.
             self.autoConnect()
+            self.control.changed()
         }
+        session.onBrightnessChange = { [weak self] in self?.control.changed() }
         sender.onBrightnessOffered = { [weak session] info in
             session?.brightnessOffered(info)
         }
         sender.onBrightness = { [weak session] level in
             session?.brightnessReported(level)
+        }
+        sender.onExtendedDisplay = { [weak self, weak session] display in
+            session?.extendedDisplay = display
+            self?.control.changed()
         }
         sender.onStats = { [weak session] frames, _ in
             session?.framesSent = frames
